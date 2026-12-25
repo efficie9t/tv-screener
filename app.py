@@ -3,7 +3,11 @@ import pandas as pd
 import numpy as np
 import math
 import time
-from tvDatafeed import TvDatafeed, Interval
+import json
+import random
+import string
+import re
+from websocket import create_connection
 from streamlit_lightweight_charts import renderLightweightCharts
 
 # ============================================================================
@@ -19,27 +23,101 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ============================================================================
-# TIMEFRAME MAPPING
+# TIMEFRAME MAPPING (TradingView WebSocket Resolution Strings)
 # ============================================================================
 TF_MAP = {
-    "1m":  (Interval.in_1_minute, "15m"),
-    "5m":  (Interval.in_5_minute, "1H"),
-    "15m": (Interval.in_15_minute, "4H"),
-    "1H":  (Interval.in_1_hour, "1D"),
-    "4H":  (Interval.in_4_hour, "1W"),
-    "1D":  (Interval.in_daily, "1M"),
-    "1W":  (Interval.in_weekly, "1M"),
-    "1M":  (Interval.in_monthly, "1M"),
+    "1m":  "1",
+    "5m":  "5",
+    "15m": "15",
+    "1H":  "60",
+    "4H":  "240",
+    "1D":  "1D",
+    "1W":  "1W",
+    "1M":  "1M",
 }
 
 # ============================================================================
-# INITIALIZE TVDATAFEED (CACHED)
+# BUILT-IN DIRECT TRADINGVIEW WEBSOCKET DATA FETCHER (ZERO TVDATAFEED NEEDED)
 # ============================================================================
-@st.cache_resource
-def get_tv():
-    return TvDatafeed()
+def _gen_session(prefix):
+    rand_str = "".join(random.choices(string.ascii_lowercase, k=12))
+    return f"{prefix}_{rand_str}"
 
-tv = get_tv()
+def _format_ws_msg(func, args):
+    payload = json.dumps({"m": func, "p": args}, separators=(",", ":"))
+    return f"~m~{len(payload)}~m~{payload}"
+
+@st.cache_data(ttl=15)
+def fetch_candles(full_sym, tf_str, ema_period=9, bars=150):
+    ws = None
+    try:
+        res = TF_MAP[tf_str]
+        chart_session = _gen_session("cs")
+        quote_session = _gen_session("qs")
+
+        ws = create_connection(
+            "wss://https://tradingview.com",
+            headers={"Origin": "https://tradingview.com"},
+            timeout=10
+        )
+
+        ws.send(_format_ws_msg("set_auth_token", ["unauthorized_user_token"]))
+        ws.send(_format_ws_msg("chart_create_session", [chart_session, ""]))
+        ws.send(_format_ws_msg("quote_create_session", [quote_session]))
+        ws.send(_format_ws_msg("quote_add_symbols", [quote_session, full_sym]))
+        ws.send(_format_ws_msg("resolve_symbol", [
+            chart_session,
+            "sds_sym_1",
+            f'={{"symbol":"{full_sym}","adjustment":"splits"}}'
+        ]))
+        ws.send(_format_ws_msg("create_series", [chart_session, "sds_1", "s1", "sds_sym_1", res, bars, ""]))
+
+        raw_chunks = ""
+        start_time = time.time()
+        while time.time() - start_time < 8:
+            msg = ws.recv()
+            if not msg:
+                continue
+            if msg.startswith("~m~") and "~h~" in msg:
+                ws.send(msg)
+                continue
+            raw_chunks += msg
+            if "series_completed" in msg or "symbol_error" in msg:
+                break
+
+        ws.close()
+
+        # Extract candle arrays from WebSocket frames
+        rows = []
+        for frame in re.split(r"~m~\d+~m~", raw_chunks):
+            if '"sds_1"' in frame and '"s":[' in frame:
+                data = json.loads(frame)
+                series_list = data.get("p", [None, {}])[1].get("sds_1", {}).get("s", [])
+                for item in series_list:
+                    v = item.get("v", [])
+                    if len(v) >= 5:
+                        rows.append({
+                            "time": int(v[0]),
+                            "open": float(v[1]),
+                            "high": float(v[2]),
+                            "low": float(v[3]),
+                            "close": float(v[4]),
+                        })
+
+        if not rows:
+            return None
+
+        df = pd.DataFrame(rows).drop_duplicates(subset=["time"]).sort_values("time").reset_index(drop=True)
+        df["ema_high"] = df["high"].ewm(span=ema_period, adjust=False).mean()
+        df["ema_low"] = df["low"].ewm(span=ema_period, adjust=False).mean()
+        return df
+    except Exception:
+        if ws:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        return None
 
 # ============================================================================
 # SIDEBAR: WATCHLIST & SCREENER CONDITIONS
@@ -103,21 +181,6 @@ spread_mult = st.sidebar.number_input("Horizontal Spread Multiplier", min_value=
 # ============================================================================
 # HELPER FUNCTIONS (MATCHING YOUR PINE SCRIPT LOGIC)
 # ============================================================================
-@st.cache_data(ttl=15)
-def fetch_candles(full_sym, tf_str, bars=150):
-    try:
-        exch, sym = full_sym.split(":")
-        interval = TF_MAP[tf_str][0]
-        df = tv.get_hist(symbol=sym, exchange=exch, interval=interval, n_bars=bars)
-        if df is None or df.empty:
-            return None
-        df = df.reset_index()
-        df["ema_high"] = df["high"].ewm(span=ema_len, adjust=False).mean()
-        df["ema_low"] = df["low"].ewm(span=ema_len, adjust=False).mean()
-        return df
-    except Exception:
-        return None
-
 def eval_price(c, h, l, cond):
     if cond == "Any":
         return True
@@ -184,11 +247,9 @@ with col_hdr2:
 # ============================================================================
 # PANE 1: INTERACTIVE CANDLESTICK CHART + EMA CHANNELS + HORIZONTAL LINES
 # ============================================================================
-df_chart = fetch_candles(st.session_state.selected_symbol, chart_tf, bars=200)
+df_chart = fetch_candles(st.session_state.selected_symbol, chart_tf, ema_period=ema_len, bars=200)
 
 if df_chart is not None and len(df_chart) > 10:
-    df_chart["time"] = (df_chart["datetime"].astype("int64") // 10**9)
-
     candles_data = [
         {
             "time": int(r["time"]),
@@ -227,7 +288,7 @@ if df_chart is not None and len(df_chart) > 10:
         },
     ]
 
-    # Add Higher Timeframe EMA Channels ("Most Important" Logic)
+    # Add Higher Timeframe EMA Channels
     if show_mtf_emas:
         htf_list = []
         if chart_tf == "1m":
@@ -245,9 +306,8 @@ if df_chart is not None and len(df_chart) > 10:
 
         colors = ["#1976D2", "#7B1FA2"]
         for idx, htf in enumerate(htf_list):
-            df_htf = fetch_candles(st.session_state.selected_symbol, htf, bars=100)
-            if df_htf is not None:
-                df_htf["time"] = (df_htf["datetime"].astype("int64") // 10**9)
+            df_htf = fetch_candles(st.session_state.selected_symbol, htf, ema_period=ema_len, bars=100)
+            if df_htf is not None and not df_htf.empty:
                 merged = pd.merge_asof(
                     df_chart[["time"]],
                     df_htf[["time", "ema_high", "ema_low"]],
@@ -318,9 +378,9 @@ need_tf3 = (tf3_cond != "Any") or (chan_rel != "Any (Ignore)")
 
 with st.spinner("Scanning watchlist..."):
     for sym in symbols:
-        d1 = fetch_candles(sym, tf1, bars=30)
-        d2 = fetch_candles(sym, tf2, bars=30)
-        d3 = fetch_candles(sym, tf3, bars=30) if need_tf3 else d2
+        d1 = fetch_candles(sym, tf1, ema_period=ema_len, bars=30)
+        d2 = fetch_candles(sym, tf2, ema_period=ema_len, bars=30)
+        d3 = fetch_candles(sym, tf3, ema_period=ema_len, bars=30) if need_tf3 else d2
 
         if d1 is None or d2 is None or d3 is None or len(d1) < 2 or len(d2) < 2 or len(d3) < 2:
             continue
